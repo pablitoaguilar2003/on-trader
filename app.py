@@ -4,7 +4,8 @@ CIS 3100 Trading System (Option 2)
 - Pulls price history from Yahoo Finance (yfinance) since each trade's init date
 - Detects ENTRY / EXIT from the price data itself (works even if the app was off)
 - Shows status as DONE / NOT DONE plus a percent-progress-to-target number
-- Publishes everything as JSON at /api/trades.json (public webservice)
+- /api/trades.json = course TradingManifest schema (public webservice)
+- /api/details.json = full detail used by the dashboard
 Run:  python app.py        (or: gunicorn app:app)
 """
 import os, time, math
@@ -93,6 +94,8 @@ def build_state():
         stop = float(r.stop_price) if r.stop_price else None
         shares = float(r.shares or 1)
         t = {"id": r.id, "symbol": r.symbol, "exchange": r.exchange, "init_date": r.init_date,
+             "end_date": r.get("end_date", "") or str((pd.Timestamp(r.init_date) + pd.Timedelta(days=7)).date()),
+             "doi": r.get("doi", "") or "ONON-pullback-whitepaper-2026-12-02",
              "entry_price": entry, "exit_price": target, "stop_price": stop, "shares": shares,
              "customers": [c.strip() for c in r.customers.split(";") if c.strip()]}
         try:
@@ -100,6 +103,7 @@ def build_state():
             bars = bars[bars.index >= pd.Timestamp(r.init_date)]
             if bars.empty:
                 raise ValueError("no price data yet")
+            t["design_price"] = float(bars["Close"].iloc[0])   # close on the start date
             ei, xi, outcome = evaluate(bars, live, entry, target, stop)
             t["last_price"] = round(live, 2)
             if ei is None:
@@ -144,8 +148,40 @@ def cors(resp):
     return resp
 
 
+TRADER_FIRST = os.environ.get("TRADER_FIRST", "Pablo")
+TRADER_LAST = os.environ.get("TRADER_LAST", "Aguilar Bautista")
+
+
+def build_manifest(state):
+    """Course 'TradingManifest' schema (trading_manifest_schema.json)."""
+    out = []
+    for t in state["trades"]:
+        live = t.get("last_price")
+        if live is None:
+            live = t["entry_price"]          # fallback so required numbers are never null
+        out.append({
+            "ticker": t["symbol"],
+            "start_date": t["init_date"],
+            "start_price": t["entry_price"],
+            "end_date": t["end_date"],
+            "target_price": t["exit_price"],
+            "doi": t["doi"],
+            # health at initiation: % gap between the price when the trade was designed and the start price
+            "initiation_status_metric": round(t.get("design_price", t["entry_price"]) / t["entry_price"] * 100 - 100, 2),
+            # % deviation of the current price from the target price
+            "pct_diff_current_vs_target": round((live / t["exit_price"] - 1) * 100, 2),
+        })
+    return {"trader_first_name": TRADER_FIRST, "trader_last_name": TRADER_LAST,
+            "timestamp": pd.Timestamp.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"), "trades": out}
+
+
 @app.route("/api/trades.json")
 def api():
+    return jsonify(build_manifest(build_state()))
+
+
+@app.route("/api/details.json")
+def details():
     return jsonify(build_state())
 
 
@@ -158,10 +194,10 @@ small{opacity:.7}</style>
 <h1 id=h>Loading…</h1><div id=perf></div><div id=t></div>
 <script>
 async function load(){
- const d=await (await fetch('/api/trades.json')).json();
+ const d=await (await fetch('/api/details.json')).json();
  h.textContent=d.trader;
  const p=d.performance;
- perf.innerHTML=`<p>Sharpe: <b>${p.sharpe==null?'n/a':p.sharpe.toFixed(2)}</b> · Sortino: <b>${p.sortino==null?'n/a':p.sortino.toFixed(2)}</b> · Realized P&L: <b>$${p.realized_pnl}</b> · Unrealized: <b>$${p.unrealized_pnl}</b><br><small>Updated ${d.generated_utc} · <a href="/api/trades.json">JSON feed</a></small></p>`;
+ perf.innerHTML=`<p>Sharpe: <b>${p.sharpe==null?'n/a':p.sharpe.toFixed(2)}</b> · Sortino: <b>${p.sortino==null?'n/a':p.sortino.toFixed(2)}</b> · Realized P&L: <b>$${p.realized_pnl}</b> · Unrealized: <b>$${p.unrealized_pnl}</b><br><small>Updated ${d.generated_utc} · <a href="/api/trades.json">manifest JSON</a></small></p>`;
  t.innerHTML=d.trades.map(x=>{
   const pr=x.progress_pct==null?0:Math.max(0,Math.min(100,x.progress_pct));
   return `<div class=card><b>${x.symbol}</b> <small>${x.exchange}</small>
